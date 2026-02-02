@@ -5,6 +5,7 @@ from typing import Any, Self
 
 from pydantic import (
     BaseModel,
+    ConfigDict,
     Field,
     field_validator,
     model_validator,
@@ -33,7 +34,7 @@ class RunCreate(BaseModel):
     )
     on_disconnect: str | None = Field(
         None,
-        description="Behavior on client disconnect: 'cancel' or 'continue' (default).",
+        description="Behavior on client disconnect: 'cancel' (default) or 'continue'.",
     )
 
     multitask_strategy: str | None = Field(
@@ -80,7 +81,11 @@ class RunCreate(BaseModel):
                     "Cannot specify both 'input' and 'command' - they are mutually exclusive"
                 )
         if self.input is None and self.command is None:
-            raise ValueError("Must specify either 'input' or 'command'")
+            if self.checkpoint is not None:
+                # Allow checkpoint-only requests by treating input as empty dict
+                self.input = {}
+            else:
+                raise ValueError("Must specify either 'input' or 'command'")
         return self
 
 
@@ -89,6 +94,8 @@ class Run(BaseModel):
 
     Status values: pending, running, error, success, timeout, interrupted
     """
+
+    model_config = ConfigDict(from_attributes=True)
 
     run_id: str
     thread_id: str
@@ -110,9 +117,6 @@ class Run(BaseModel):
         if not isinstance(v, str):
             raise ValueError(f"Status must be a string, got {type(v)}")
         return validate_run_status(v)
-
-    class Config:
-        from_attributes = True
 
 
 class RunStatus(BaseModel):

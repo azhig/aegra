@@ -6,6 +6,7 @@ import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
 from dotenv import load_dotenv
 
@@ -25,15 +26,22 @@ from asgi_correlation_id import CorrelationIdMiddleware
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from starlette.middleware.authentication import AuthenticationMiddleware
+
+from src.agent_server.settings import settings
 
 from .api.assistants import router as assistants_router
 from .api.runs import router as runs_router
 from .api.store import router as store_router
 from .api.threads import router as threads_router
-from .core.auth_middleware import get_auth_backend, on_auth_error
+from .config import HttpConfig, load_http_config
+from .core.app_loader import load_custom_app
+from .core.auth_deps import auth_dependency
 from .core.database import db_manager
 from .core.health import router as health_router
+from .core.route_merger import (
+    merge_exception_handlers,
+    merge_lifespans,
+)
 from .middleware import DoubleEncodedJSONMiddleware, StructLogMiddleware
 from .models.errors import AgentProtocolError, get_error_type
 from .observability.base import get_observability_manager
@@ -49,6 +57,9 @@ active_runs: dict[str, asyncio.Task] = {}
 
 setup_logging()
 logger = structlog.getLogger(__name__)
+
+# Default CORS headers required for LangGraph SDK stream reconnection
+DEFAULT_EXPOSE_HEADERS = ["Content-Location", "Location"]
 
 
 @asynccontextmanager
@@ -96,46 +107,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     await db_manager.close()
 
 
-# Create FastAPI application
-app = FastAPI(
-    title="Aegra",
-    description="Aegra: Production-ready Agent Protocol server built on LangGraph",
-    version="0.1.0",
-    docs_url="/docs",
-    redoc_url="/redoc",
-    lifespan=lifespan,
-)
-
-app.add_middleware(StructLogMiddleware)
-app.add_middleware(CorrelationIdMiddleware)
-
-# Add CORS middleware
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],  # Configure appropriately for production
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-# Add middleware to handle double-encoded JSON from frontend
-app.add_middleware(DoubleEncodedJSONMiddleware)
-
-# Add authentication middleware (must be added after CORS)
-app.add_middleware(
-    AuthenticationMiddleware, backend=get_auth_backend(), on_error=on_auth_error
-)
-
-# Include routers
-app.include_router(health_router, prefix="", tags=["Health"])
-app.include_router(assistants_router, prefix="", tags=["Assistants"])
-app.include_router(threads_router, prefix="", tags=["Threads"])
-app.include_router(runs_router, prefix="", tags=["Runs"])
-app.include_router(store_router, prefix="", tags=["Store"])
-
-
-# Error handling
-@app.exception_handler(HTTPException)
+# Define core exception handlers
 async def agent_protocol_exception_handler(
     _request: Request, exc: HTTPException
 ) -> JSONResponse:
@@ -150,7 +122,6 @@ async def agent_protocol_exception_handler(
     )
 
 
-@app.exception_handler(Exception)
 async def general_exception_handler(_request: Request, exc: Exception) -> JSONResponse:
     """Handle unexpected exceptions"""
     return JSONResponse(
@@ -163,16 +134,203 @@ async def general_exception_handler(_request: Request, exc: Exception) -> JSONRe
     )
 
 
-@app.get("/")
-async def root() -> dict[str, str]:
+exception_handlers = {
+    HTTPException: agent_protocol_exception_handler,
+    Exception: general_exception_handler,
+}
+
+
+# Define root endpoint handler
+async def root_handler() -> dict[str, str]:
     """Root endpoint"""
-    return {"message": "Aegra", "version": "0.1.0", "status": "running"}
+    return {
+        "message": settings.app.PROJECT_NAME,
+        "version": settings.app.VERSION,
+        "status": "running",
+    }
+
+
+def _apply_auth_to_routes(app: FastAPI, auth_deps: list[Any]) -> None:
+    """Apply auth dependency to all existing routes in the FastAPI app.
+
+    This function recursively processes all routes including nested routers,
+    adding the auth dependency to each route that doesn't already have it.
+    Auth dependencies are prepended to ensure they run first (fail-fast).
+
+    Args:
+        app: FastAPI application instance
+        auth_deps: List of dependencies to apply (e.g., [Depends(require_auth)])
+    """
+    from fastapi.routing import APIRoute, APIRouter
+
+    def process_routes(routes: list) -> None:
+        """Recursively process routes and nested routers."""
+        for route in routes:
+            if isinstance(route, APIRoute):
+                # Add auth dependency if not already present
+                existing_deps = list(route.dependencies or [])
+                # Check if auth dependency is already present
+                auth_dep_ids = {id(dep) for dep in auth_deps}
+                existing_dep_ids = {id(dep) for dep in existing_deps}
+                if not auth_dep_ids.intersection(existing_dep_ids):
+                    # Prepend auth deps so they run first (fail-fast)
+                    route.dependencies = auth_deps + existing_deps
+            elif isinstance(route, APIRouter):
+                # Process nested router
+                process_routes(route.routes)
+            elif hasattr(route, "routes"):
+                # Handle other route types that have nested routes
+                process_routes(route.routes)
+
+    process_routes(app.routes)
+    logger.info("Applied authentication dependency to custom routes")
+
+
+def _add_cors_middleware(app: FastAPI, cors_config: dict[str, Any] | None) -> None:
+    """Add CORS middleware with config or defaults.
+
+    Args:
+        app: FastAPI application instance
+        cors_config: CORS configuration dict or None for defaults
+    """
+    if cors_config:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=cors_config.get("allow_origins", ["*"]),
+            allow_credentials=cors_config.get("allow_credentials", True),
+            allow_methods=cors_config.get("allow_methods", ["*"]),
+            allow_headers=cors_config.get("allow_headers", ["*"]),
+            expose_headers=cors_config.get("expose_headers", DEFAULT_EXPOSE_HEADERS),
+            max_age=cors_config.get("max_age", 600),
+        )
+    else:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=["*"],
+            allow_credentials=True,
+            allow_methods=["*"],
+            allow_headers=["*"],
+            expose_headers=DEFAULT_EXPOSE_HEADERS,
+        )
+
+
+def _add_common_middleware(app: FastAPI, cors_config: dict[str, Any] | None) -> None:
+    """Add common middleware stack in correct order.
+
+    Middleware runs in reverse registration order, so we register:
+    1. DoubleEncodedJSONMiddleware (outermost - runs first)
+    2. CORSMiddleware (handles preflight early)
+    3. CorrelationIdMiddleware (adds request ID)
+    4. StructLogMiddleware (innermost - logs with correlation ID)
+
+    Args:
+        app: FastAPI application instance
+        cors_config: CORS configuration dict or None for defaults
+    """
+    app.add_middleware(StructLogMiddleware)
+    app.add_middleware(CorrelationIdMiddleware)
+    _add_cors_middleware(app, cors_config)
+    app.add_middleware(DoubleEncodedJSONMiddleware)
+
+
+def _include_core_routers(app: FastAPI) -> None:
+    """Include all core API routers with auth dependency.
+
+    Routers are included in consistent order:
+    1. Health (no auth)
+    2. Assistants (with auth)
+    3. Threads (with auth)
+    4. Runs (with auth)
+    5. Store (with auth)
+
+    Args:
+        app: FastAPI application instance
+    """
+    app.include_router(health_router, prefix="", tags=["Health"])
+    app.include_router(
+        assistants_router, dependencies=auth_dependency, prefix="", tags=["Assistants"]
+    )
+    app.include_router(
+        threads_router, dependencies=auth_dependency, prefix="", tags=["Threads"]
+    )
+    app.include_router(
+        runs_router, dependencies=auth_dependency, prefix="", tags=["Runs"]
+    )
+    app.include_router(
+        store_router, dependencies=auth_dependency, prefix="", tags=["Store"]
+    )
+
+
+def create_app() -> FastAPI:
+    """Create and configure the FastAPI application.
+
+    Returns:
+        Configured FastAPI application instance
+    """
+    http_config: HttpConfig | None = load_http_config()
+    cors_config = http_config.get("cors") if http_config else None
+
+    # Try to load custom app if configured
+    user_app = None
+    if http_config and http_config.get("app"):
+        try:
+            user_app = load_custom_app(http_config["app"])
+            logger.info("Custom app loaded successfully")
+        except Exception as e:
+            logger.error(f"Failed to load custom app: {e}", exc_info=True)
+            raise
+
+    if user_app:
+        if not isinstance(user_app, FastAPI):
+            raise TypeError(
+                "Custom apps must be FastAPI applications. "
+                "Use: from fastapi import FastAPI; app = FastAPI()"
+            )
+
+        application = user_app
+        _include_core_routers(application)
+
+        # Add root endpoint if not already defined
+        if not any(
+            route.path == "/" for route in application.routes if hasattr(route, "path")
+        ):
+            application.get("/")(root_handler)
+
+        application = merge_lifespans(application, lifespan)
+        application = merge_exception_handlers(application, exception_handlers)
+        _add_common_middleware(application, cors_config)
+
+        # Apply auth to custom routes if enabled
+        if http_config and http_config.get("enable_custom_route_auth", False):
+            _apply_auth_to_routes(application, auth_dependency)
+    else:
+        application = FastAPI(
+            title=settings.app.PROJECT_NAME,
+            description="Production-ready Agent Protocol server",
+            version=settings.app.VERSION,
+            debug=settings.app.DEBUG,
+            docs_url="/docs",
+            redoc_url="/redoc",
+            lifespan=lifespan,
+        )
+
+        _add_common_middleware(application, cors_config)
+        _include_core_routers(application)
+
+        for exc_type, handler in exception_handlers.items():
+            application.exception_handler(exc_type)(handler)
+
+        application.get("/")(root_handler)
+
+    return application
+
+
+# Create application instance
+app = create_app()
 
 
 if __name__ == "__main__":
-    import os
-
     import uvicorn
 
-    port = int(os.getenv("PORT", "8000"))
-    uvicorn.run(app, host="0.0.0.0", port=port)  # nosec B104 - binding to all interfaces is intentional
+    port = int(settings.app.PORT)
+    uvicorn.run(app, host=settings.app.HOST, port=port)  # nosec B104 - binding to all interfaces is intentional

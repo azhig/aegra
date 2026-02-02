@@ -3,12 +3,15 @@
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import Mock, patch
 
 import pytest
 from langgraph.graph import StateGraph
 
 from agent_server.services.langgraph_service import LangGraphService
+
+# Import settings to patch it reliably
+from src.agent_server.settings import settings
 
 
 class DummyStateGraph(StateGraph):
@@ -51,10 +54,13 @@ class TestLangGraphServiceRealFiles:
             config_path = Path(temp_dir) / "env_config.json"
             config_path.write_text(json.dumps(config_data))
 
-            monkeypatch.setenv("AEGRA_CONFIG", str(config_path))
-
-            with patch(
-                "agent_server.services.langgraph_service.LangGraphService._ensure_default_assistants"
+            # Directly patch settings object. This is more reliable than monkeypatch.setenv
+            # because the Settings object is instantiated once at module import time.
+            with (
+                patch.object(settings.app, "AEGRA_CONFIG", str(config_path)),
+                patch(
+                    "agent_server.services.langgraph_service.LangGraphService._ensure_default_assistants"
+                ),
             ):
                 service = LangGraphService()
                 await service.initialize()
@@ -65,18 +71,27 @@ class TestLangGraphServiceRealFiles:
     @pytest.mark.asyncio
     async def test_initialize_fallback_to_langgraph_json(self, monkeypatch):
         """Test fallback to langgraph.json when aegra.json not found"""
+        import sys
+
         config_data = {"graphs": {"fallback_graph": "./graphs/fallback.py:graph"}}
 
-        with TemporaryDirectory() as temp_dir:
+        # Windows has issues with temp directory cleanup when files are still open
+        # Use manual cleanup with error handling to work around this
+        temp_dir_obj = TemporaryDirectory()
+        temp_dir = temp_dir_obj.name
+        try:
             langgraph_path = Path(temp_dir) / "langgraph.json"
             langgraph_path.write_text(json.dumps(config_data))
 
-            # Change to temp directory and clear AEGRA_CONFIG
-            monkeypatch.delenv("AEGRA_CONFIG", raising=False)
+            # Change working directory so relative path lookups work
             monkeypatch.chdir(temp_dir)
 
-            with patch(
-                "agent_server.services.langgraph_service.LangGraphService._ensure_default_assistants"
+            # Ensure AEGRA_CONFIG is None so fallback logic triggers
+            with (
+                patch.object(settings.app, "AEGRA_CONFIG", None),
+                patch(
+                    "agent_server.services.langgraph_service.LangGraphService._ensure_default_assistants"
+                ),
             ):
                 service = LangGraphService()
                 await service.initialize()
@@ -84,6 +99,16 @@ class TestLangGraphServiceRealFiles:
                 assert service.config == config_data
                 # Path will be relative since we changed directory
                 assert service.config_path.name == "langgraph.json"
+        finally:
+            # Windows may have file handle issues, so use ignore_errors
+            try:
+                temp_dir_obj.cleanup()
+            except (PermissionError, OSError):
+                # On Windows, files may still be locked - ignore cleanup errors
+                if sys.platform == "win32":
+                    pass
+                else:
+                    raise
 
     @pytest.mark.asyncio
     async def test_initialize_invalid_json_file(self):
@@ -125,6 +150,8 @@ class TestLangGraphServiceDatabase:
 
         mock_graph = DummyStateGraph()
         mock_compiled_graph = Mock()
+        # Add copy method to mock since get_graph uses .copy(update=...)
+        mock_compiled_graph.copy = Mock(return_value=mock_compiled_graph)
 
         with (
             patch.object(service, "_load_graph_from_file", return_value=mock_graph),
@@ -133,20 +160,22 @@ class TestLangGraphServiceDatabase:
             # Mock database manager methods
             mock_checkpointer = Mock()
             mock_store = Mock()
-            mock_db_manager.get_checkpointer = AsyncMock(return_value=mock_checkpointer)
-            mock_db_manager.get_store = AsyncMock(return_value=mock_store)
 
-            # Mock graph compilation
+            # FIX: Changed AsyncMock to Mock because getters are now synchronous
+            mock_db_manager.get_checkpointer = Mock(return_value=mock_checkpointer)
+            mock_db_manager.get_store = Mock(return_value=mock_store)
+
+            # Mock graph compilation (for base graph caching)
             mock_graph.compile = Mock(return_value=mock_compiled_graph)
 
-            result = await service.get_graph("db_graph")
-
-            assert result == mock_compiled_graph
-            mock_db_manager.get_checkpointer.assert_called_once()
-            mock_db_manager.get_store.assert_called_once()
-            mock_graph.compile.assert_called_once_with(
-                checkpointer=mock_checkpointer, store=mock_store
-            )
+            # get_graph is now a context manager
+            async with service.get_graph("db_graph") as result:
+                assert result == mock_compiled_graph
+                mock_db_manager.get_checkpointer.assert_called_once()
+                mock_db_manager.get_store.assert_called_once()
+                # Base graph is compiled once, then copy is called with checkpointer/store
+                mock_graph.compile.assert_called_once()
+                mock_compiled_graph.copy.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_get_graph_already_compiled(self):
@@ -160,10 +189,10 @@ class TestLangGraphServiceDatabase:
         }
 
         mock_compiled_graph = Mock()
-        # Graph doesn't have compile method (already compiled)
-        del (
-            mock_compiled_graph.compile
-        )  # Remove compile method to simulate already compiled graph
+        # Graph doesn't have compile method (already compiled Pregel)
+        mock_compiled_graph.compile = None  # Simulate already compiled graph
+        # Add copy method since get_graph uses .copy(update=...)
+        mock_compiled_graph.copy = Mock(return_value=mock_compiled_graph)
 
         with (
             patch.object(
@@ -173,15 +202,17 @@ class TestLangGraphServiceDatabase:
         ):
             mock_checkpointer = Mock()
             mock_store = Mock()
-            mock_db_manager.get_checkpointer = AsyncMock(return_value=mock_checkpointer)
-            mock_db_manager.get_store = AsyncMock(return_value=mock_store)
 
-            result = await service.get_graph("compiled_graph")
+            # FIX: Changed AsyncMock to Mock
+            mock_db_manager.get_checkpointer = Mock(return_value=mock_checkpointer)
+            mock_db_manager.get_store = Mock(return_value=mock_store)
 
-            # Result should be the compiled graph (may be a copy)
-            assert result is not None
-            # Should not call compile on already compiled graph
-            assert not hasattr(mock_compiled_graph, "compile")
+            # get_graph is now a context manager
+            async with service.get_graph("compiled_graph") as result:
+                # Result should be the compiled graph (may be a copy)
+                assert result is not None
+                # copy should be called with checkpointer/store
+                mock_compiled_graph.copy.assert_called_once()
 
 
 class TestLangGraphServiceGraphLoading:
@@ -280,18 +311,23 @@ class TestLangGraphServiceErrorHandling:
         }
 
         mock_graph = Mock()
+        mock_compiled = Mock()
+        mock_compiled.copy = Mock(return_value=mock_compiled)
+        mock_graph.compile = Mock(return_value=mock_compiled)
 
         with (
             patch.object(service, "_load_graph_from_file", return_value=mock_graph),
             patch("agent_server.core.database.db_manager") as mock_db_manager,
         ):
             # Mock database error
-            mock_db_manager.get_checkpointer = AsyncMock(
+            # FIX: Changed AsyncMock to Mock (synchronous getter raising exception)
+            mock_db_manager.get_checkpointer = Mock(
                 side_effect=Exception("Database error")
             )
 
             with pytest.raises(Exception, match="Database error"):
-                await service.get_graph("error_graph")
+                async with service.get_graph("error_graph"):
+                    pass
 
     @pytest.mark.asyncio
     async def test_get_graph_compilation_error(self):
@@ -311,11 +347,13 @@ class TestLangGraphServiceErrorHandling:
             patch.object(service, "_load_graph_from_file", return_value=mock_graph),
             patch("agent_server.core.database.db_manager") as mock_db_manager,
         ):
-            mock_db_manager.get_checkpointer = AsyncMock(return_value="checkpointer")
-            mock_db_manager.get_store = AsyncMock(return_value="store")
+            # FIX: Changed AsyncMock to Mock
+            mock_db_manager.get_checkpointer = Mock(return_value="checkpointer")
+            mock_db_manager.get_store = Mock(return_value="store")
 
             with pytest.raises(Exception, match="Compilation error"):
-                await service.get_graph("compile_error_graph")
+                async with service.get_graph("compile_error_graph"):
+                    pass
 
     @pytest.mark.asyncio
     async def test_initialize_file_permission_error(self):
@@ -361,42 +399,54 @@ class TestLangGraphServiceConcurrency:
 
         mock_graph = DummyStateGraph()
         mock_compiled_graph = Mock()
+        mock_compiled_graph.copy = Mock(return_value=mock_compiled_graph)
 
         with (
             patch.object(service, "_load_graph_from_file", return_value=mock_graph),
             patch("agent_server.core.database.db_manager") as mock_db_manager,
         ):
-            mock_db_manager.get_checkpointer = AsyncMock(return_value="checkpointer")
-            mock_db_manager.get_store = AsyncMock(return_value="store")
+            # FIX: Changed AsyncMock to Mock
+            mock_db_manager.get_checkpointer = Mock(return_value="checkpointer")
+            mock_db_manager.get_store = Mock(return_value="store")
             mock_graph.compile = Mock(return_value=mock_compiled_graph)
 
-            # Load same graph concurrently
+            # Load same graph concurrently using context managers
             import asyncio
 
+            async def get_graph_task():
+                async with service.get_graph("concurrent_graph") as graph:
+                    return graph
+
             tasks = [
-                service.get_graph("concurrent_graph"),
-                service.get_graph("concurrent_graph"),
-                service.get_graph("concurrent_graph"),
+                get_graph_task(),
+                get_graph_task(),
+                get_graph_task(),
             ]
 
             results = await asyncio.gather(*tasks)
 
-            # All should return the same compiled graph
+            # All should return the compiled graph (copies)
             assert all(result == mock_compiled_graph for result in results)
-            # Should only load from file once due to caching
+            # Should only compile once due to base graph caching
             assert mock_graph.compile.call_count == 1
+            # copy is called once per request (3 times)
+            assert mock_compiled_graph.copy.call_count == 3
 
     @pytest.mark.asyncio
     async def test_concurrent_cache_invalidation(self):
         """Test concurrent cache invalidation"""
         service = LangGraphService()
-        service._graph_cache = {"graph1": Mock(), "graph2": Mock(), "graph3": Mock()}
+        service._base_graph_cache = {
+            "graph1": Mock(),
+            "graph2": Mock(),
+            "graph3": Mock(),
+        }
 
         import asyncio
 
         async def invalidate_graph(graph_id):
             service.invalidate_cache(graph_id)
-            return len(service._graph_cache)
+            return len(service._base_graph_cache)
 
         # Invalidate different graphs concurrently
         tasks = [
@@ -408,7 +458,7 @@ class TestLangGraphServiceConcurrency:
         results = await asyncio.gather(*tasks)
 
         # Cache should be empty after all invalidations
-        assert service._graph_cache == {}
+        assert service._base_graph_cache == {}
         # All results should be 0 (empty cache) - check individually
         # Note: concurrent execution may cause intermediate states
         assert all(
